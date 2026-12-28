@@ -1,4 +1,5 @@
-import { useEffect, useState, type ButtonHTMLAttributes, type ReactNode } from 'react';
+import { mutate } from '@/lib/mutate';
+import { useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react';
 
 export const Card = ({ children, className = '' }: { children: ReactNode; className?: string }) => (
   <div className={`glass rounded-2xl p-3 ${className}`}>{children}</div>
@@ -30,13 +31,33 @@ export function Bar({ ratio, danger }: { ratio: number; danger: boolean }) {
 
 interface Item<T> { getValue(): Promise<T>; setValue(v: T): Promise<void>; watch(cb: (v: T) => void): () => void }
 
-export function useItem<T>(item: Item<T>, initial: T): [T, (v: T) => Promise<void>] {
+export function useItem<T>(item: Item<T>, initial: T): [T, (v: T | ((current: T) => T)) => Promise<void>] {
   const [val, setVal] = useState<T>(initial);
+  const pending = useRef(0);
   useEffect(() => {
-    item.getValue().then(setVal);
-    return item.watch((v) => setVal(v));
-  }, []);
-  return [val, async (v: T) => { setVal(v); await item.setValue(v); }];
+    let active = true;
+    const refresh = (value: T) => {
+      if (active && !pending.current) setVal(value);
+    };
+    item.getValue().then(refresh);
+    const stop = item.watch(refresh);
+    return () => { active = false; stop(); };
+  }, [item]);
+  return [val, async (v) => {
+    const update = typeof v === 'function' ? v as (current: T) => T : () => v as T;
+    pending.current++;
+    setVal(update);
+    try {
+      const saved = await mutate(item, update);
+      if (pending.current === 1) setVal(saved);
+    } catch (error) {
+      const saved = await item.getValue();
+      if (pending.current === 1) setVal(saved);
+      throw error;
+    } finally {
+      pending.current--;
+    }
+  }];
 }
 
 export function useFlash(): [string, (m: string) => void] {
