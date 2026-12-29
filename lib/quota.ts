@@ -21,28 +21,33 @@ async function fetchJsonWithTimeout(url: string, timeoutMs = 10_000): Promise<Re
 
 export async function fetchClaudeUsage(preferences: Array<string | null | undefined>) {
   const orgs = await fetchJsonWithTimeout('https://claude.ai/api/organizations');
-  if (!orgs.ok) return { ok: false, status: orgs.status } as const;
+  if (!orgs.ok) return { ok: false, status: orgs.status, orgs: undefined } as const;
   const pick = pickClaudeOrg(await orgs.json(), preferences);
-  if (!pick.id) return { ok: false, status: 0 } as const;
-  const response = await fetchJsonWithTimeout(`https://claude.ai/api/organizations/${encodeURIComponent(pick.id)}/usage`);
-  if (!response.ok) return { ok: false, status: response.status } as const;
-  const data = await response.json();
-  const parsed = parseUsage(data, pick.id, Date.now());
-  return {
-    ok: true as const,
-    readings: parsed.buckets,
-    shape: parsed.shape,
-    orgId: pick.id,
-    orgs: pick.orgs,
-    schemaReport: {
+  if (!pick.id) return { ok: false, status: 0, orgs: pick.orgs } as const;
+  try {
+    const response = await fetchJsonWithTimeout(`https://claude.ai/api/organizations/${encodeURIComponent(pick.id)}/usage`);
+    if (!response.ok) return { ok: false, status: response.status, orgs: pick.orgs } as const;
+    const data = await response.json();
+    const parsed = parseUsage(data, pick.id, Date.now());
+    return {
+      ok: true as const,
+      readings: parsed.buckets,
       shape: parsed.shape,
-      unknownKeys: parsed.unknownKeys,
-      orgSource: pick.reason,
-      orgCount: pick.orgs.length,
-      orgPick: { reason: pick.reason, ambiguous: pick.ambiguous },
-      schema: redactSchema(data),
-    },
-  };
+      orgId: pick.id,
+      orgs: pick.orgs,
+      schemaReport: {
+        shape: parsed.shape,
+        unknownKeys: parsed.unknownKeys,
+        orgSource: pick.reason,
+        orgCount: pick.orgs.length,
+        orgPick: { reason: pick.reason, ambiguous: pick.ambiguous },
+        schema: redactSchema(data),
+      },
+    };
+  } catch {
+    // Discovery succeeded even if the usage request timed out or returned invalid JSON.
+    return { ok: false, status: 0, orgs: pick.orgs } as const;
+  }
 }
 
 export function parseChatGPTLimitResponse(data: any): LimitWarning | null {

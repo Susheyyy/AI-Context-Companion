@@ -180,20 +180,27 @@ export function registerMessages(provider: ProviderId) {
     }
   });
 
-  // ---- cross-model continuity: insert a pending handoff into this site's input ----
-  (async () => {
-    const pending = await pendingItem.getValue();
-    if (!pending || pending.provider !== provider || pending.expires < Date.now()) return;
-    const started = Date.now();
-    const iv = setInterval(async () => {
-      const el = findInput();
-      if (el) {
-        clearInterval(iv);
-        const result = await browser.runtime.sendMessage({ type: 'TAKE_HANDOFF', pending }).catch(() => null);
-        if (!result?.ok) return;
-        setInputText(el, pending.text);
-        toast(`Context inserted into ${provider}. Review it, then press send.`);
-      } else if (Date.now() - started > 20000) clearInterval(iv);
-    }, 500);
-  })();
+  void pickUpHandoff(provider);
+}
+
+export async function pickUpHandoff(provider: ProviderId) {
+  const deadline = Date.now() + 20_000;
+  let pending: Awaited<ReturnType<typeof pendingItem.getValue>> = null;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const current = await pendingItem.getValue().catch(() => undefined);
+    if (current === undefined) continue;
+    if (!current || current.provider !== provider || Date.now() >= Math.min(current.expires, deadline)) return;
+    if (pending && (pending.expires !== current.expires || pending.text !== current.text)) return;
+    pending = current;
+    const el = findInput();
+    if (!el) continue;
+    // Await each claim before polling again. A failed write leaves the item
+    // intact, while a successful claim or replacement ends this attempt.
+    const result = await browser.runtime.sendMessage({ type: 'TAKE_HANDOFF', pending }).catch(() => null);
+    if (!result?.ok) continue;
+    setInputText(el, pending.text);
+    toast(`Context inserted into ${provider}. Review it, then press send.`);
+    return;
+  }
 }

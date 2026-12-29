@@ -10,7 +10,7 @@ import {
   sessionsItem, pendingItem,
   settingsItem,
   updateBannerItem,
-  usageEngineItem,
+  mutateEngine,
   usageWasActiveItem,
   warnedItem,
 } from '@/lib/storage';
@@ -39,11 +39,7 @@ import {
 import type { LimitWarning, ProviderId } from '@/lib/types';
 import type { BucketReading, ComputedBucketView, TurnEvent, UsageEngineStorage } from '@/lib/usage-types';
 
-function mutateEngine(fn: (state: UsageEngineStorage) => UsageEngineStorage) {
-  return mutate(usageEngineItem, fn, getUsageEngineState);
-}
-
-async function saveOrgs(orgs: Array<{ id: string; label: string; plan?: string | null }> | undefined) {
+async function saveOrgs(orgs: ReadonlyArray<{ id: string; label: string; plan?: string | null }> | undefined) {
   if (!orgs?.length) return;
   await mutate(claudeOrgsItem, () => orgs.map((o) => ({ id: o.id, label: o.label, plan: o.plan ?? null })));
 }
@@ -53,7 +49,17 @@ async function saveOrgs(orgs: Array<{ id: string; label: string; plan?: string |
  * The organization is chosen deliberately (user pin > organization claude.ai is using > last synced > chat-capable),
  * never blindly `orgs[0]`, because each organization reports different usage.
  */
-async function syncClaudeEndpoint(force = false): Promise<{ ok: boolean; error?: string }> {
+let syncTail: Promise<void> = Promise.resolve();
+
+function syncClaudeEndpoint(force = false) {
+  // Re-read the pin and acquire a fresh lease only after the previous sync
+  // has finished its finally block. The persisted lease still guards restarts.
+  const run = syncTail.then(() => runClaudeSync(force));
+  syncTail = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+async function runClaudeSync(force: boolean): Promise<{ ok: boolean; error?: string }> {
   const settings = await getSettings();
   if (!force && !settings.claudeEndpointOptIn) {
     return { ok: false, error: 'Auto-sync disabled' };
@@ -88,14 +94,13 @@ async function syncClaudeEndpoint(force = false): Promise<{ ok: boolean; error?:
         const tabRes: any = await browser.tabs
           .sendMessage(t.id, { type: 'SYNC_CLAUDE_SAME_ORIGIN', pinnedOrgId: pinned, stickyOrgId: sticky })
           .catch(() => null);
+        await saveOrgs(tabRes?.orgs);
         if (tabRes?.schemaReport) await mutate(schemaItem, () => tabRes.schemaReport);
         if (tabRes?.ok && Array.isArray(tabRes.readings) && tabRes.readings.length > 0) {
-          await saveOrgs(tabRes.orgs);
           await mutateEngine((s) => clearBackoff(ingestReadings(s, tabRes.readings as BucketReading[], Date.now())));
           return { ok: true };
         }
         if (tabRes?.ok && tabRes.shape === 'empty') {
-          await saveOrgs(tabRes.orgs);
           return { ok: true };
         }
       }
@@ -103,6 +108,7 @@ async function syncClaudeEndpoint(force = false): Promise<{ ok: boolean; error?:
 
     // 2. Background fetch fallback (uses credentials: 'include', no cookies permission needed)
     const result = await fetchClaudeUsage([pinned, sticky]);
+    await saveOrgs(result.orgs);
     if (!result.ok) {
       const { status } = result;
       if (status === 401 || status === 403) {
@@ -113,10 +119,9 @@ async function syncClaudeEndpoint(force = false): Promise<{ ok: boolean; error?:
         const attempts = (state.backoffAttempts ?? 0) + 1;
         await setBackoff(attempts, Math.min(30 * 60_000, 30_000 * Math.pow(2, attempts - 1)));
       }
-      return { ok: false, error: status ? `HTTP ${status}` : 'No Claude organization found' };
+      return { ok: false, error: status ? `HTTP ${status}` : result.orgs?.length ? 'Unable to load Claude usage' : 'No Claude organization found' };
     }
     const { readings, orgId } = result;
-    await saveOrgs(result.orgs);
     await mutate(schemaItem, () => result.schemaReport);
     if (readings.length === 0) {
       if (result.shape === 'empty') {
@@ -161,7 +166,7 @@ async function getClaudeBucketsSummary(): Promise<{
     claudeOrgsItem.getValue(),
     streamDiagItem.getValue(),
   ]);
-  const key = pinned && state.accounts[pinned] ? pinned : state.activeAccountKey || 'default';
+  const key = pinned || state.activeAccountKey || 'default';
   const acc = getOrCreateAccount(state, key);
   const now = Date.now();
   const buckets = Object.values(acc.buckets)
@@ -457,6 +462,10 @@ async function doSyncStreamScript() {
 }
 
 export default defineBackground(() => {
+  // Enqueue bootstrap before any messages, without delaying listener registration.
+  void mutateEngine((state) => state).catch(() => {
+    console.warn('Usage initialization failed. The next usage write will retry.');
+  });
   browser.runtime.onMessage.addListener((msg: any, sender, sendResponse) => {
     if (sender.id !== browser.runtime.id) {
       sendResponse({ ok: false, error: 'Unauthorized sender' });

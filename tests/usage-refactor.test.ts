@@ -3,7 +3,7 @@ import { badge, quotaView, shouldAlert, usageFor } from '@/lib/usage';
 import { computeBucketView, ingestReadings, parseUsage } from '@/lib/usage-engine';
 import { DEFAULT_MODELS, normalizeSettings } from '@/lib/settings';
 import { formatLocalReset, MAX_RESET_BOUND_MS, validReset } from '@/lib/limits';
-import { fetchClaudeUsage, parseChatGPTLimitResponse } from '@/lib/quota';
+import { fetchChatGPTQuota, fetchClaudeUsage, parseChatGPTLimitResponse } from '@/lib/quota';
 import { boundedChunks } from '@/lib/stream-reader';
 import { completeWithSettings } from '@/lib/llm';
 import { PROVIDER_IDS } from '@/lib/providers';
@@ -52,6 +52,51 @@ it('recognizes quota variants and rejects invalid capacity', () => {
     { rate_limits: [{ message_window: { capacity: 10, used: 8 } }] },
   ]) expect(parseChatGPTLimitResponse(data)?.percentage).toBe(80);
   expect(parseChatGPTLimitResponse({ message_limit: { cap: 0, remaining: 1 } })).toBeNull();
+});
+
+it('requests ChatGPT account quota with credentials and stops on the first valid response', async () => {
+  const fetcher = vi.fn().mockResolvedValue(Response.json({ message_limit: { cap: 20, remaining: 5 } }));
+  vi.stubGlobal('fetch', fetcher);
+  try {
+    await expect(fetchChatGPTQuota()).resolves.toMatchObject({ percentage: 75, remaining: 5, source: 'api' });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(fetcher).toHaveBeenCalledWith('https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27',
+      expect.objectContaining({ method: 'GET', credentials: 'include', headers: { Accept: 'application/json' } }));
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('tries the configured origin in order after HTTP errors and unrecognized payloads', async () => {
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(Response.json({ message_limit: { cap: 10, remaining: 9 } }, { status: 403 }))
+    .mockResolvedValueOnce(Response.json({ unsupported: true }))
+    .mockResolvedValueOnce(Response.json({ remaining_message_count: 0, message_cap: 10 }));
+  vi.stubGlobal('fetch', fetcher);
+  try {
+    await expect(fetchChatGPTQuota('https://chat.openai.com')).resolves.toMatchObject({ percentage: 100, remaining: 0 });
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+      'https://chat.openai.com/backend-api/accounts/check/v4-2023-04-27',
+      'https://chat.openai.com/backend-api/sentinel/chat-requirements',
+      'https://chat.openai.com/backend-api/wham/usage',
+    ]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('returns null after a network failure, malformed JSON and an invalid quota', async () => {
+  const fetcher = vi.fn()
+    .mockRejectedValueOnce(new TypeError('offline'))
+    .mockResolvedValueOnce(new Response('not JSON'))
+    .mockResolvedValueOnce(Response.json({ message_limit: { cap: 0, remaining: 1 } }));
+  vi.stubGlobal('fetch', fetcher);
+  try {
+    await expect(fetchChatGPTQuota()).resolves.toBeNull();
+    expect(fetcher).toHaveBeenCalledTimes(3);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 it('caps bytes when the final chunk crosses the boundary', async () => {

@@ -1,8 +1,13 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { pickUpHandoff } from '@/lib/content/messaging';
+import { pendingItem } from '@/lib/storage';
 import { mountFloatingPill } from '@/lib/content/ui';
 import { observeConversation } from '@/lib/content/scrape';
 import { detectProvider, PROVIDERS, PROVIDER_IDS } from '@/lib/providers';
 import { browser } from '#imports';
+
+// Select the promise overload instead of the callback overload returning void.
+const runtime: { sendMessage(message: unknown): Promise<unknown> } = browser.runtime;
 
 vi.mock('@/lib/scrapers', async (original) => ({
   ...await original<typeof import('@/lib/scrapers')>(),
@@ -19,7 +24,7 @@ for (const id of PROVIDER_IDS) {
   for (const host of PROVIDERS[id].hosts) {
     it('renders the pill and queues a transfer on ' + host, async () => {
       expect(detectProvider(host)).toBe(id);
-      const send = vi.spyOn(browser.runtime, 'sendMessage').mockResolvedValue({ ok: true });
+      const send = vi.spyOn(runtime, 'sendMessage').mockResolvedValue({ ok: true });
       const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
       Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async () => {} } });
       try {
@@ -45,7 +50,7 @@ for (const id of PROVIDER_IDS) {
 
 it('debounces Enter and send-button events for the same prompt', async () => {
   vi.useFakeTimers();
-  const send = vi.spyOn(browser.runtime, 'sendMessage').mockResolvedValue({ ok: true });
+  const send = vi.spyOn(runtime, 'sendMessage').mockResolvedValue({ ok: true });
   const input = document.createElement('textarea');
   input.value = 'Hello';
   const button = document.createElement('button');
@@ -65,4 +70,34 @@ it('debounces Enter and send-button events for the same prompt', async () => {
     for (const [type, handler, options] of listeners.mock.calls) window.removeEventListener(type, handler, options);
     vi.clearAllTimers();
   }
+});
+
+it('retries a failed handoff claim and inserts once after recovery', async () => {
+  vi.useFakeTimers();
+  const input = document.createElement('textarea');
+  document.body.append(input);
+  const pending = { provider: 'gemini' as const, text: 'Retry me', expires: Date.now() + 5000 };
+  vi.spyOn(pendingItem, 'getValue').mockResolvedValue(pending);
+  const send = vi.spyOn(runtime, 'sendMessage').mockResolvedValueOnce({ ok: false }).mockResolvedValue({ ok: true });
+  const pickup = pickUpHandoff('gemini');
+  await vi.advanceTimersByTimeAsync(500);
+  expect(input.value).toBe('');
+  await vi.advanceTimersByTimeAsync(500);
+  await pickup;
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(input.value).toBe(pending.text);
+});
+
+it('stops retrying a claim when another handoff replaces it', async () => {
+  vi.useFakeTimers();
+  const input = document.createElement('textarea');
+  document.body.append(input);
+  const pending = { provider: 'gemini' as const, text: 'old', expires: Date.now() + 5000 };
+  vi.spyOn(pendingItem, 'getValue').mockResolvedValueOnce(pending).mockResolvedValue({ ...pending, text: 'new' });
+  const send = vi.spyOn(runtime, 'sendMessage').mockRejectedValue(new Error('worker asleep'));
+  const pickup = pickUpHandoff('gemini');
+  await vi.advanceTimersByTimeAsync(1200);
+  await pickup;
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(input.value).toBe('');
 });

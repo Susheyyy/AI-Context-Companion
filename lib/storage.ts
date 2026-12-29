@@ -27,14 +27,19 @@ export const warnedItem = storage.defineItem<Record<string, number>>('local:warn
 export const usageWasActiveItem = storage.defineItem<Record<string, boolean>>('local:usage_was_active', { fallback: {} });
 export const usageEngineItem = storage.defineItem<UsageEngineStorage>('local:usage_engine_v2', {
   fallback: DEFAULT_USAGE_ENGINE,
-  init: async () => ({ ...DEFAULT_USAGE_ENGINE, events: await legacyEvents.getValue() }),
-  version: 2,
-  migrations: {
-    2: async (old: UsageEngineStorage) => ({
-      ...old, events: old.events ?? await legacyEvents.getValue(),
-    }),
-  },
 });
+
+// Only the worker calls this. Importing storage in a popup or tab must never
+// start an independent WXT initialization write. An empty events array is a
+// completed migration too, so a cleared log never reimports legacy events.
+export function mutateEngine(update: (state: UsageEngineStorage) => UsageEngineStorage) {
+  return mutate(usageEngineItem, async (state) => {
+    if (Array.isArray(state.events)) return update(state);
+    const events = await legacyEvents.getValue();
+    return update({ ...state, events: Array.isArray(events) ? events : [] });
+  }, getUsageEngineState);
+}
+
 export const syncItem = storage.defineItem<{ lastAttempt: number; owner?: string }>('local:sync', {
   fallback: { lastAttempt: 0 },
 });

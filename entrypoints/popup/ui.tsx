@@ -33,29 +33,34 @@ interface Item<T> { getValue(): Promise<T>; setValue(v: T): Promise<void>; watch
 
 export function useItem<T>(item: Item<T>, initial: T): [T, (v: T | ((current: T) => T)) => Promise<void>] {
   const [val, setVal] = useState<T>(initial);
-  const pending = useRef(0);
+  const generation = useRef(0);
+  const pending = useRef(false);
   useEffect(() => {
     let active = true;
     const refresh = (value: T) => {
       if (active && !pending.current) setVal(value);
     };
-    item.getValue().then(refresh);
+    const initialGeneration = generation.current;
+    item.getValue().then((value) => {
+      if (initialGeneration === generation.current) refresh(value);
+    });
     const stop = item.watch(refresh);
     return () => { active = false; stop(); };
   }, [item]);
   return [val, async (v) => {
     const update = typeof v === 'function' ? v as (current: T) => T : () => v as T;
-    pending.current++;
+    const mine = ++generation.current;
+    pending.current = true;
     setVal(update);
     try {
       const saved = await mutate(item, update);
-      if (pending.current === 1) setVal(saved);
+      if (generation.current === mine) setVal(saved);
     } catch (error) {
       const saved = await item.getValue();
-      if (pending.current === 1) setVal(saved);
+      if (generation.current === mine) setVal(saved);
       throw error;
     } finally {
-      pending.current--;
+      if (generation.current === mine) pending.current = false;
     }
   }];
 }
