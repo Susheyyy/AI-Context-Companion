@@ -304,8 +304,8 @@ export function parseResetFlexible(v: unknown, now: number = Date.now()): number
 
 function windowTarget(key: string): { bucketId: string; kind: BucketKind; label: string } | null {
   const k = key.toLowerCase();
-  if (/^5h$|five|session/.test(k)) return { bucketId: 'five_hour', kind: 'session', label: SESSION_LABEL };
-  if (/^7d$|seven|week/.test(k)) return { bucketId: 'seven_day', kind: 'weekly_all', label: WEEKLY_LABEL };
+  if (/^(5h|five[_ -]?hours?|session)$/.test(k)) return { bucketId: 'five_hour', kind: 'session', label: SESSION_LABEL };
+  if (/^(7d|seven[_ -]?days?|week|weekly|weekly_all)$/.test(k)) return { bucketId: 'seven_day', kind: 'weekly_all', label: WEEKLY_LABEL };
   return null; // e.g. overage windows are not tracked here
 }
 
@@ -377,6 +377,7 @@ export function extractStreamUsageFromFrame(
   if ('five_hour' in obj || 'seven_day' in obj || Array.isArray(obj.limits)) {
     const parsed = parseUsage(obj, accountKey, now);
     for (const b of parsed.buckets) {
+      if (b.bucketId !== 'five_hour' && b.bucketId !== 'seven_day' && b.kind !== 'weekly_model') continue;
       if (b.pct !== null && Number.isFinite(b.pct) && validReset(b.resetsAt, now)) {
         readings.push({ ...b, source: 'stream' });
       }
@@ -413,10 +414,10 @@ export function extractStreamUsageFromFrame(
   if (ml && typeof ml === 'object' && !Array.isArray(ml)) {
     let rawUtil: number | null = null;
     let pct: number | null = null;
-    if (typeof ml.utilization === 'number' && Number.isFinite(ml.utilization)) {
+    if (typeof ml.utilization === 'number' && ml.utilization >= 0 && ml.utilization <= 1) {
       rawUtil = ml.utilization;
       pct = clampPct(Math.round(ml.utilization * 100));
-    } else if (typeof ml.percent === 'number' && Number.isFinite(ml.percent)) {
+    } else if (typeof ml.percent === 'number' && ml.percent >= 0 && ml.percent <= 100) {
       rawUtil = ml.percent;
       pct = clampPct(Math.round(ml.percent));
     }
@@ -433,9 +434,11 @@ export function extractStreamUsageFromFrame(
     }
 
     if (pct !== null && validReset(resetsAt, now)) {
-      const bucketId = typeof ml.window === 'string' && ml.window.includes('week') ? 'seven_day' : 'five_hour';
-      const kind: BucketKind = bucketId === 'seven_day' ? 'weekly_all' : 'session';
-      const label = kind === 'weekly_all' ? WEEKLY_SHORT_LABEL : SESSION_LABEL;
+      // Legacy unlabelled message_limit frames describe the session.
+      const key = ml.window === undefined && obj.window === undefined ? 'session' : ml.window ?? obj.window;
+      const target = typeof key === 'string' ? windowTarget(key) : null;
+      if (!target) return readings;
+      const { bucketId, kind, label } = target;
       if (!readings.some((r) => r.bucketId === bucketId)) {
         readings.push({
           accountKey,
@@ -514,6 +517,7 @@ export function ingestReadings(
 
     // Case 1: Null utilization -> distinct phase (not_started or not_applicable), never 0%
     if (reading.pct === null) {
+      if (prev?.anchor || prev?.pending.length) continue;
       nextBuckets[reading.bucketId] = {
         bucketId: reading.bucketId,
         kind: reading.kind,
@@ -532,6 +536,7 @@ export function ingestReadings(
       continue;
     }
 
+    if (!Number.isFinite(reading.pct) || reading.pct < 0 || reading.pct > 100) continue;
     const newPhase: Phase = reading.pct >= 100 ? 'limited' : 'running';
     const newWindowId = makeWindowId(reading.bucketId, reading.resetsAt, reading.fetchedAt);
 
@@ -634,7 +639,7 @@ export function ingestReadings(
       prev.windowId === newWindowId &&
       reading.pct > prev.anchor.pct &&
       reading.fetchedAt - prev.anchor.at <= CALIB_MAX_GAP_MS &&
-      consumed.length > 0
+      consumed.length > 0 && consumed.every((turn) => turn.settled)
     ) {
       const deltaPct = reading.pct - prev.anchor.pct;
       const sumUnits = consumed.reduce((acc, t) => acc + computeTurnCost(t), 0);
@@ -769,6 +774,29 @@ export function recordTurnEvent(
   };
 }
 
+// A provider reading may reconcile a turn before the DOM finishes rendering.
+export function finishTurn(state: UsageEngineStorage, id: string, outTok: number): UsageEngineStorage {
+  if (!id || !Number.isSafeInteger(outTok) || outTok <= 0) return state;
+  for (const account of Object.values(state.accounts)) {
+    let changed = false;
+    const finish = (turn: TurnEvent) => {
+      if (turn.id !== id || turn.settled) return turn;
+      changed = true;
+      return { ...turn, settled: true, outTok };
+    };
+    const reconciledTurns = account.reconciledTurns.map(finish);
+    const buckets = { ...account.buckets };
+    for (const [key, bucket] of Object.entries(buckets)) {
+      if (bucket.kind === 'session') buckets[key] = { ...bucket, pending: bucket.pending.map(finish) };
+    }
+    if (changed) {
+      const updated = { ...account, buckets, reconciledTurns };
+      return { ...state, accounts: { ...state.accounts, [account.accountKey]: updated } };
+    }
+  }
+  return state;
+}
+
 function estimateSinceAnchor(bucket: BucketState, now: number, anchorAt: number | null) {
   const predictedUnits = bucket.pending.reduce((sum, t) => sum + computeTurnCost(t), 0);
   const delta = predictedUnits * bucket.calib.perUnit;
@@ -817,14 +845,16 @@ export function computeBucketView(
     }
     // Turns occurred after reset before a new provider reading arrived: never leak expired %
     const calibrated = bucket.calib.n >= MIN_CALIB_SAMPLES;
-    const est = calibrated ? estimateSinceAnchor(bucket, now, bucket.anchor.resetsAt) : undefined;
+    const est = calibrated
+      ? estimateSinceAnchor({ ...bucket, pending: turnsAfterReset }, now, bucket.anchor.resetsAt)
+      : undefined;
     const view: ComputedBucketView = {
       ...common,
       phase: 'running',
-      pct: est ? est.est : 0,
+      pct: est?.est ?? null,
       resetsAt: null,
       source: 'local',
-      confidence: est ? 'estimated' : 'as_of_last_reply',
+      confidence: est ? 'estimated' : 'unavailable',
       fetchedAt: bucket.anchor.at,
       pendingTurnsCount: turnsAfterReset.length,
     };
@@ -837,10 +867,10 @@ export function computeBucketView(
     return {
       ...common,
       phase: bucket.phase,
-      pct: bucket.phase === 'not_applicable' ? null : 0,
+      pct: null,
       resetsAt: bucket.anchor?.resetsAt ?? null,
       source: bucket.anchor?.source ?? 'local',
-      confidence: bucket.anchor ? 'exact_fresh' : 'as_of_last_reply',
+      confidence: 'unavailable',
       fetchedAt: bucket.anchor?.at ?? null,
       pendingTurnsCount: 0,
     };
@@ -877,15 +907,15 @@ export function computeBucketView(
     return view;
   }
 
-  // Turns seen (or fresh window) with no provider reading yet: show 0% or local estimate, never "Unavailable"
+  // Turns seen (or fresh window) with no provider reading yet: only show an estimate after calibration
   const est = pendingCount > 0 && calibrated ? estimateSinceAnchor(bucket, now, null) : undefined;
   const view: ComputedBucketView = {
     ...common,
     phase: pendingCount > 0 ? 'running' : 'not_started',
-    pct: est ? est.est : 0,
+    pct: est?.est ?? null,
     resetsAt: null,
     source: 'local',
-    confidence: est ? 'estimated' : 'as_of_last_reply',
+    confidence: est ? 'estimated' : 'unavailable',
     fetchedAt: null,
     pendingTurnsCount: pendingCount,
   };

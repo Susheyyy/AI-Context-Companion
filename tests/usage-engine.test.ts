@@ -45,12 +45,12 @@ describe('Track 2 Usage Engine', () => {
     expect(weekly.pct).toBe(43);
   });
 
-  it('keeps null readings as not_started with 0% in view', () => {
+  it('keeps null readings as not_started with unknown usage', () => {
     const readings = parseUsage({ five_hour: { utilization: null, resets_at: null } }, 'org-1', 1000).buckets;
     const state = ingestReadings(emptyState(), readings, 1000);
     const view = computeBucketView(state.accounts['org-1'].buckets['five_hour'], 2000);
     expect(view.phase).toBe('not_started');
-    expect(view.pct).toBe(0);
+    expect(view.pct).toBeNull();
   });
 
   it('marks expired window as expired_idle and resets cleanly to 0%', () => {
