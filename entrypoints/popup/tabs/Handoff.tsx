@@ -1,7 +1,8 @@
+import { quotaWarning } from '@/lib/usage';
 import { useState } from 'react';
 import { Btn, Card, Muted, useFlash, useItem } from '../ui';
 import { askTab } from '@/lib/tab';
-import { getSettings, handoffsItem, queueHandoff, supportBannerDismissedAtItem } from '@/lib/storage';
+import { settingsItem, DEFAULT_SETTINGS, getSettings, handoffsItem, queueHandoff, supportBannerDismissedAtItem } from '@/lib/storage';
 import { getActiveSupportUrl, shouldShowSupportPrompt } from '@/lib/support';
 import { buildHandoff, renderCapsule, retainHandoffs, sanitizeSecrets, type HandoffSections } from '@/lib/handoff';
 import { PROVIDERS, PROVIDER_IDS } from '@/lib/providers';
@@ -14,6 +15,7 @@ const INITIAL_VISIBLE_HANDOFFS = 6;
 
 export default function Handoff({ onOpenSettings }: { onOpenSettings?: () => void }) {
   const [text, setText] = useState('');
+  const [settings] = useItem(settingsItem, DEFAULT_SETTINGS);
   const [conv, setConv] = useState<Conversation | null>(null);
   const [sections, setSections] = useState<HandoffSections | null>(null);
   const [options, setOptions] = useState<CapsuleOptions>(DEFAULT_CAPSULE_OPTIONS);
@@ -138,7 +140,7 @@ export default function Handoff({ onOpenSettings }: { onOpenSettings?: () => voi
           </Btn>
       {err && <Muted className="text-rose-300">{err}</Muted>}
 
-      {conv?.limitWarning?.detected && (
+      {conv?.limitWarning && quotaWarning(conv.limitWarning, settings.threshold) && (
         <div className="rounded-xl border border-amber-400/30 bg-amber-500/15 p-2.5 text-amber-200">
           <div className="flex items-center gap-1.5 font-medium text-[12px]">
             <span>⚠️</span>

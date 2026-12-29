@@ -1,3 +1,4 @@
+import { conversationTitle } from '@/lib/providers';
 import { browser } from '#imports';
 import { detectLimitWarning, detectModel, findInput, getInputText, scrapeMessages, setInputText, userMessageCount } from '@/lib/scrapers';
 import { pendingItem } from '@/lib/storage';
@@ -52,7 +53,7 @@ export function registerMessages(provider: ProviderId) {
       const userMessages = userMessageCount(provider);
       checkQuotaViaBackgroundOrBanner(provider).then((limitWarning) => {
         sendResponse({ limitWarning, userMessages });
-      });
+      }).catch(() => sendResponse({ limitWarning: null, userMessages }));
       return true;
     }
 
@@ -69,7 +70,7 @@ export function registerMessages(provider: ProviderId) {
         ok: true,
         chatId,
         provider,
-        title: document.title.replace(/\s*[-|–].*$/, '') || 'Untitled',
+        title: conversationTitle(document.title, provider),
         url: location.href,
         model: detectModel(provider),
         messages,
@@ -138,18 +139,18 @@ export function registerMessages(provider: ProviderId) {
     }
 
     if (msg?.type === 'GET_CONVERSATION') {
-      const { messages, structured } = scrapeMessages(provider);
-      checkQuotaViaBackgroundOrBanner(provider).then((limitWarning) => {
-        sendResponse({
+      Promise.resolve().then(async () => {
+        const { messages, structured } = scrapeMessages(provider);
+        return {
           provider,
-          title: document.title.replace(/\s*[-|–].*$/, '') || 'Untitled',
+          title: conversationTitle(document.title, provider),
           url: location.href,
           model: detectModel(provider),
           messages,
           structured,
-          limitWarning,
-        });
-      });
+          limitWarning: await checkQuotaViaBackgroundOrBanner(provider).catch(() => null),
+        };
+      }).then(sendResponse).catch(() => sendResponse(null));
       return true;
     }
 
