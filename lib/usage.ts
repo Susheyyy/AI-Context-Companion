@@ -57,11 +57,12 @@ export function appendEvent(state: UsageEngineStorage, event: UsageEvent): Usage
   return { ...state, events: events.slice(-5000) };
 }
 
-export function badge(view: ComputedBucketView, threshold: number) {
-  const pct = view.pct ?? 0;
+export function badge(view: ComputedBucketView | undefined, threshold: number) {
+  if (view?.pct == null || view.confidence === 'unavailable') return { text: '?', color: '#6b7280' };
+  const pct = view.pct;
   const idle = view.phase === 'expired_idle' || view.phase === 'not_started' || pct === 0;
   const color = idle ? '#10b981' : view.confidence === 'exact_stale' ? '#6b7280'
-    : pct >= threshold * 100 ? '#f43f5e' : pct >= 60 ? '#f59e0b' : '#6366f1';
+    : pct / 100 >= threshold ? '#f43f5e' : pct >= 60 ? '#f59e0b' : '#6366f1';
   return { text: `${pct}%`, color };
 }
 
@@ -70,4 +71,9 @@ export function shouldAlert(view: ComputedBucketView, threshold: number, now: nu
   return view.pct !== null && view.pct / 100 >= threshold &&
     (view.confidence === 'exact_fresh' ||
       (view.confidence === 'as_of_last_reply' && view.fetchedAt !== null && now - view.fetchedAt <= 300_000));
+}
+
+export function quotaWarning(warning: LimitWarning | null | undefined, threshold: number) {
+  return !!warning?.detected && (warning.remaining === 0 ||
+    (warning.percentage != null && warning.percentage / 100 >= threshold));
 }

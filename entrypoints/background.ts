@@ -31,6 +31,7 @@ import { versionArtifacts } from '@/lib/coding/versioning';
 import type { CodingSnapshot } from '@/lib/coding/types';
 import {
   computeBucketView,
+  finishTurn,
   getOrCreateAccount,
   ingestReadings,
   recordTurnEvent,
@@ -187,12 +188,13 @@ async function getClaudeBucketsSummary(): Promise<{
 
 async function getClaudeLimitSummary(): Promise<LimitWarning | null> {
   const { buckets } = await getClaudeBucketsSummary();
-  const session = buckets.find((b) => b.kind === 'session') ?? buckets[0];
+  const session = buckets.find((b) => b.kind === 'session');
+  const { threshold } = await getSettings();
   if (!session || session.pct === null) return null;
 
   return {
-    detected: session.pct >= 80,
-    message: session.pct >= 80
+    detected: session.pct / 100 >= threshold,
+    message: session.pct / 100 >= threshold
       ? `Claude ${session.label} at ${session.pct}%`
       : `Claude ${session.label}: ${session.pct}%`,
     resetsIn: formatLocalReset(session.resetsAt),
@@ -263,22 +265,10 @@ async function updateBadge() {
     return;
   }
 
-  const { buckets, lastError } = await getClaudeBucketsSummary();
+  const { buckets } = await getClaudeBucketsSummary();
 
   // Extension icon badge shows ONLY the 5-Hour (daily/session) limit, never weekly limits.
   const session = buckets.find((b) => b.kind === 'session');
-
-  if (!session || session.pct === null) {
-    const isAuthErr = typeof lastError === 'string' && /401|403|unauthorized|signed in/i.test(lastError);
-    if (isAuthErr) {
-      await browser.action.setBadgeText({ text: '?' });
-      await browser.action.setBadgeBackgroundColor({ color: '#6b7280' });
-    } else {
-      await browser.action.setBadgeText({ text: '0%' });
-      await browser.action.setBadgeBackgroundColor({ color: '#10b981' });
-    }
-    return;
-  }
 
   const { text, color } = badge(session, s.threshold);
   await browser.action.setBadgeText({ text });
@@ -326,7 +316,7 @@ async function checkUsageResets(preferredTabId?: number) {
     const next = { ...previous };
     let changed = false;
     for (const id of PROVIDER_IDS) {
-      if (id === 'claude' && !usable.length) continue;
+      if (id === 'claude' && !usable.some((v) => v.pct !== null)) continue;
       const active = id === 'claude'
         ? usable.some((v) => (v.pct ?? 0) > 0 && v.phase !== 'expired_idle')
         : usageFor(state, id, settings.limits[id]).used > 0;
@@ -365,7 +355,7 @@ async function onMessageSent(msg: any, tabId?: number) {
       tools: [],
       attachments: msg.attachments ?? 0,
       aborted: false,
-      settled: true,
+      settled: false,
     };
     return recordTurnEvent(next, turn);
   });
@@ -492,6 +482,14 @@ export default defineBackground(() => {
 
     if (msg?.type === 'MSG_SENT') {
       onMessageSent(msg, sender.tab?.id).then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: false }));
+      return true;
+    }
+
+    if (msg?.type === 'TURN_COMPLETE' && typeof msg.turnId === 'string' &&
+        sender.tab?.url?.startsWith('https://claude.ai/')) {
+      mutateEngine((state) => finishTurn(state, msg.turnId, msg.outTok))
+        .then(() => sendResponse({ ok: true }))
+        .catch(() => sendResponse({ ok: false }));
       return true;
     }
 
@@ -673,14 +671,14 @@ export default defineBackground(() => {
     if (msg?.type === 'OPEN_CLAUDE_USAGE') {
       browser.tabs
         .create({ url: 'https://claude.ai/settings/usage' })
-        .then(() => sendResponse({ ok: true }));
+        .then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: false }));
       return true;
     }
 
     if (msg?.type === 'TRANSFER' && msg?.to) {
       const url = PROVIDERS[msg.to as ProviderId]?.newUrl;
       if (url) {
-        browser.tabs.create({ url }).then(() => sendResponse({ ok: true }));
+        browser.tabs.create({ url }).then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: false }));
         return true;
       }
     }

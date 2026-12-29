@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Bar, Card, Muted, useItem } from '../ui';
 import { DEFAULT_SETTINGS, DEFAULT_USAGE_ENGINE, normalizeSettings, sessionsItem, settingsItem, usageEngineItem } from '@/lib/storage';
 import { PROVIDERS, PROVIDER_IDS } from '@/lib/providers';
-import { quotaView, usageFor } from '@/lib/usage';
+import { quotaView, quotaWarning, usageFor } from '@/lib/usage';
 import { formatLocalReset } from '@/lib/limits';
 import { activeProvider, askTab } from '@/lib/tab';
 import { browser } from '#imports';
@@ -173,7 +173,7 @@ export default function Usage({ onOpenSettings }: { onOpenSettings?: () => void 
       <div
         key={b.bucketId}
         className={`rounded-xl border p-3 transition-all ${
-          b.pct !== null && b.pct >= 85
+          b.pct !== null && b.pct / 100 >= settings.threshold
             ? 'border-rose-400/30 bg-rose-500/10'
             : 'border-white/10 bg-white/5'
         }`}
@@ -190,7 +190,7 @@ export default function Usage({ onOpenSettings }: { onOpenSettings?: () => void 
             <div className="mt-2 flex items-baseline justify-between">
               <div className="flex items-baseline gap-1.5">
                 <span className="text-[20px] font-bold tracking-tight text-white tabular-nums">
-                  {b.pct ?? 0}%
+                  {b.pct === null ? '?' : `${b.pct}%`}
                 </span>
                 {b.sinceUpdate && (
                   <span className="text-[10.5px] text-white/55 tabular-nums" title="Estimated extra usage since the last provider reading">
@@ -205,7 +205,7 @@ export default function Usage({ onOpenSettings }: { onOpenSettings?: () => void 
               )}
             </div>
             <div className="mt-1.5">
-              <Bar ratio={(b.pct ?? 0) / 100} danger={(b.pct ?? 0) >= settings.threshold * 100} />
+              {b.pct !== null && <Bar ratio={b.pct / 100} danger={b.pct / 100 >= settings.threshold} />}
             </div>
             {helperCopy && (
               <p className="mt-1.5 text-[10.5px] text-white/55">{helperCopy}</p>
@@ -306,7 +306,7 @@ export default function Usage({ onOpenSettings }: { onOpenSettings?: () => void 
     return (
       <Card
         className={`flex flex-col gap-2 border ${
-          activeQuota.pct >= settings.threshold * 100
+          activeQuota.pct / 100 >= settings.threshold
             ? 'border-rose-400/30 bg-rose-500/10'
             : activeQuota.confidence === 'exact_fresh'
             ? 'border-emerald-400/30 bg-emerald-500/10'
@@ -352,7 +352,7 @@ export default function Usage({ onOpenSettings }: { onOpenSettings?: () => void 
           )}
         </div>
 
-        <Bar ratio={activeQuota.pct / 100} danger={activeQuota.pct >= settings.threshold * 100} />
+        <Bar ratio={activeQuota.pct / 100} danger={activeQuota.pct / 100 >= settings.threshold} />
 
         {activeQuota.remaining !== undefined && (
           <p className="text-[10.5px] text-emerald-200/85">
@@ -377,7 +377,7 @@ export default function Usage({ onOpenSettings }: { onOpenSettings?: () => void 
         </div>
       )}
 
-      {bannerWarning && (
+      {bannerWarning && quotaWarning(bannerWarning, settings.threshold) && (
         <div className="rounded-xl border border-amber-400/30 bg-amber-500/15 p-2.5 text-[11.5px] text-amber-200">
           <div className="font-semibold">⚠️ {bannerWarning.message}</div>
           {bannerWarning.resetsIn && (
@@ -406,11 +406,10 @@ export default function Usage({ onOpenSettings }: { onOpenSettings?: () => void 
                     (b) =>
                       (b.kind === 'session' || b.bucketId === 'five_hour') &&
                       b.pct !== null &&
-                      b.phase !== 'expired_idle' &&
                       !(b.confidence === 'estimated' && b.source === 'local'),
                   )
                 : undefined;
-            const ratio = claudeSession ? (claudeSession.pct ?? 0) / 100 : stat.ratio;
+            const ratio = p !== 'claude' ? stat.ratio : claudeSession?.pct == null ? null : claudeSession.pct / 100;
 
             return (
               <div key={p} className="flex flex-col gap-1">
@@ -419,10 +418,10 @@ export default function Usage({ onOpenSettings }: { onOpenSettings?: () => void 
                   <span className="text-white/50 tabular-nums">
                     {claudeSession
                       ? `${claudeSession.pct}% (5h)`
-                      : `${stat.used}/${stat.limit} turns (${lim.windowHours}h)`}
+                      : p === 'claude' ? '?' : `${stat.used}/${stat.limit} turns (${lim.windowHours}h)`}
                   </span>
                 </div>
-                <Bar ratio={ratio} danger={ratio >= settings.threshold} />
+                {ratio !== null && <Bar ratio={ratio} danger={ratio >= settings.threshold} />}
               </div>
             );
           })}

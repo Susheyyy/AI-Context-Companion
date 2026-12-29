@@ -1,12 +1,12 @@
 import { expect, it, vi } from 'vitest';
-import { badge, quotaView, shouldAlert, usageFor } from '@/lib/usage';
+import { badge, quotaView, quotaWarning, shouldAlert, usageFor } from '@/lib/usage';
 import { computeBucketView, ingestReadings, parseUsage } from '@/lib/usage-engine';
 import { DEFAULT_MODELS, normalizeSettings } from '@/lib/settings';
 import { formatLocalReset, MAX_RESET_BOUND_MS, validReset } from '@/lib/limits';
 import { fetchChatGPTQuota, fetchClaudeUsage, parseChatGPTLimitResponse } from '@/lib/quota';
 import { boundedChunks } from '@/lib/stream-reader';
 import { completeWithSettings } from '@/lib/llm';
-import { PROVIDER_IDS } from '@/lib/providers';
+import { conversationTitle, PROVIDER_IDS } from '@/lib/providers';
 
 for (const provider of PROVIDER_IDS) {
   it(provider + ' badge and warning snapshots', () => {
@@ -144,3 +144,18 @@ for (const provider of ['openai', 'groq'] as const) {
     }
   });
 }
+
+it('distinguishes unknown quota from zero and respects custom thresholds', () => {
+  expect(badge(undefined, 0.8)).toEqual({ text: '?', color: '#6b7280' });
+  const unknown = parseChatGPTLimitResponse({ message_limit: { remaining: 5 } });
+  expect(unknown?.percentage).toBeNull();
+  expect(quotaWarning(unknown, 0.5)).toBe(false);
+  const warning = { detected: true, message: 'Usage', percentage: 70 };
+  expect(quotaWarning(warning, 0.65)).toBe(true);
+  expect(quotaWarning(warning, 0.9)).toBe(false);
+});
+
+it('strips only the active site suffix from hyphenated titles', () => {
+  expect(conversationTitle('A-B - design review - Claude', 'claude')).toBe('A-B - design review');
+  expect(conversationTitle('A-B | Gemini', 'claude')).toBe('A-B | Gemini');
+});
