@@ -109,6 +109,9 @@ import type { ImprovePreset, ProviderId } from '@/lib/types';
           </div>
         </Card>
 
+        {result?.fallbackReason && (
+          <p role="status" className="text-xs text-amber-300">{result.fallbackReason} Used local rules.</p>
+        )}
         {err && <Muted className="text-rose-300">{err}</Muted>}
 
             {result && (

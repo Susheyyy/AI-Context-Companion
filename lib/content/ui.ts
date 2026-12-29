@@ -1,5 +1,5 @@
 import { browser } from '#imports';
-import { PROVIDER_IDS, PROVIDERS } from '@/lib/providers';
+import { conversationTitle, PROVIDER_IDS, PROVIDERS } from '@/lib/providers';
 import { detectModel, findInput, getInputText, scrapeMessages, setInputText } from '@/lib/scrapers';
 import { queueHandoff } from '@/lib/storage';
 import { extractHandoffSections, renderCapsule } from '@/lib/handoff';
@@ -74,7 +74,7 @@ export async function triggerInlineImprove(provider: ProviderId) {
     }
     const targetEl = findInput() || el;
     setInputText(targetEl, res.result.text);
-    const label = res.result.mode === 'ai' ? res.result.providerUsed : 'Local';
+    const label = res.result.fallbackReason ? `${res.result.fallbackReason} Used local rules` : res.result.providerUsed;
     const shield = res.result.redactedCount > 0 ? ` · 🛡️ ${res.result.redactedCount} redacted` : '';
     toast(`✨ Improved (${label}${shield})`, () => {
       const restoreEl = findInput() || targetEl;
@@ -179,7 +179,7 @@ export function mountFloatingPill(provider: ProviderId) {
     if (!messages.length) return null;
     const conv: Conversation = {
       provider,
-      title: document.title.replace(/\s*[-|–].*$/, '') || 'Untitled',
+      title: conversationTitle(document.title, provider),
       url: location.href,
       model: detectModel(provider),
       messages,
