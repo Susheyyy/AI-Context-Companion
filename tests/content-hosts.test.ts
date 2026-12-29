@@ -1,3 +1,5 @@
+import { scrapeMessages } from '@/lib/scrapers';
+import { countTokens } from '@/lib/tokens';
 import { afterEach, expect, it, vi } from 'vitest';
 import { pickUpHandoff } from '@/lib/content/messaging';
 import { pendingItem } from '@/lib/storage';
@@ -11,7 +13,7 @@ const runtime: { sendMessage(message: unknown): Promise<unknown> } = browser.run
 
 vi.mock('@/lib/scrapers', async (original) => ({
   ...await original<typeof import('@/lib/scrapers')>(),
-  scrapeMessages: () => ({ messages: [{ role: 'user', text: 'Keep this context' }], structured: true }),
+  scrapeMessages: vi.fn(() => ({ messages: [{ role: 'user', text: 'Keep this context' }], structured: true })),
 }));
 
 afterEach(() => {
@@ -48,25 +50,69 @@ for (const id of PROVIDER_IDS) {
   }
 }
 
-it('debounces Enter and send-button events for the same prompt', async () => {
+it('ignores unrelated clicks and unconfirmed attempts while preserving rapid sends', async () => {
   vi.useFakeTimers();
   const send = vi.spyOn(runtime, 'sendMessage').mockResolvedValue({ ok: true });
   const input = document.createElement('textarea');
-  input.value = 'Hello';
+  const form = document.createElement('form');
   const button = document.createElement('button');
-  button.id = 'send-button';
-  document.body.append(input, button);
+  button.type = 'button';
+  form.append(input, button);
+  document.body.append(form);
   const listeners = vi.spyOn(window, 'addEventListener');
-  const observer = vi.spyOn(MutationObserver.prototype, 'observe').mockImplementation(() => {});
+  vi.spyOn(MutationObserver.prototype, 'observe').mockImplementation(() => {});
   try {
     observeConversation('gemini');
-    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    button.setAttribute('aria-label', 'Attach');
+    button.click();
+    input.value = 'Draft';
+    button.setAttribute('aria-label', 'Model picker');
     button.click();
     await vi.advanceTimersByTimeAsync(350);
-    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).not.toHaveBeenCalled();
+
+    button.id = 'send-button';
+    button.click();
+    await vi.advanceTimersByTimeAsync(350);
+    expect(send).not.toHaveBeenCalled();
+
+    for (const text of ['First', 'Second']) {
+      input.value = text;
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      button.click();
+      input.value = '';
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    await vi.advanceTimersByTimeAsync(350);
+    expect(send).toHaveBeenCalledTimes(2);
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'MSG_SENT', provider: 'gemini' }));
   } finally {
-    observer.mockRestore();
+    for (const [type, handler, options] of listeners.mock.calls) window.removeEventListener(type, handler, options);
+    vi.clearAllTimers();
+  }
+});
+
+it('reports only the completed Claude reply count for the matching turn', async () => {
+  vi.useFakeTimers();
+  const send = vi.spyOn(runtime, 'sendMessage').mockResolvedValue({ ok: true });
+  const input = document.createElement('textarea');
+  document.body.append(input);
+  const listeners = vi.spyOn(window, 'addEventListener');
+  vi.spyOn(MutationObserver.prototype, 'observe').mockImplementation(() => {});
+  try {
+    observeConversation('claude');
+    input.value = 'Question';
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    input.value = '';
+    await vi.advanceTimersByTimeAsync(300);
+    const text = 'This is the completed response.';
+    vi.mocked(scrapeMessages).mockReturnValueOnce({
+      messages: [{ role: 'user', text: 'Question' }, { role: 'assistant', text }], structured: true,
+    });
+    await vi.advanceTimersByTimeAsync(1250);
+    const turn = send.mock.calls[0][0] as { turnId: string };
+    expect(send).toHaveBeenCalledWith({ type: 'TURN_COMPLETE', turnId: turn.turnId, outTok: countTokens(text) });
+  } finally {
     for (const [type, handler, options] of listeners.mock.calls) window.removeEventListener(type, handler, options);
     vi.clearAllTimers();
   }

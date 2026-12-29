@@ -290,7 +290,7 @@ export function detectLimitWarning(p: ProviderId): LimitWarning | null {
           return {
             detected: true,
             message: text.slice(0, 100).trim(),
-            percentage: 100,
+            percentage: null,
             isRealQuota: true,
             confidence: 'observed',
             source: 'banner',
@@ -303,7 +303,7 @@ export function detectLimitWarning(p: ProviderId): LimitWarning | null {
         return {
           detected: true,
           message: gptTextarea.placeholder.slice(0, 100).trim(),
-          percentage: 100,
+          percentage: /limit reached|reached .*limit/i.test(gptTextarea.placeholder) ? 100 : null,
           isRealQuota: true,
           confidence: 'observed',
           source: 'banner',

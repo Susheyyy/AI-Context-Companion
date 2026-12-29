@@ -1,5 +1,6 @@
+import { conversationTitle } from '@/lib/providers';
 import { browser } from '#imports';
-import { detectClaudeTurnFeatures, detectModel, scrapeClaudeUsagePage, scrapeMessages, userMessageCount } from '@/lib/scrapers';
+import { detectClaudeTurnFeatures, detectModel, findInput, getInputText, scrapeClaudeUsagePage, scrapeMessages, userMessageCount } from '@/lib/scrapers';
 import { getSettings, settingsItem } from '@/lib/storage';
 import { extractCodeArtifacts, isProviderStreaming, shouldAutoCaptureCodingSnapshot } from '@/lib/coding/extractor';
 import { countTokens } from '@/lib/tokens';
@@ -23,35 +24,92 @@ export function observeConversation(provider: ProviderId) {
   // ---- usage tracking: a +1 jump in user messages = a sent prompt. Bigger jumps = history loading. ----
   const counts = new Map<string, number>();
   let timer: number | undefined;
-  let lastSentTime = 0;
+  let candidate: { input: HTMLElement; before: number; path: string } | undefined;
+  type Reply = { turnId: string; recorded: Promise<boolean> };
+  const replies = new Map<string, Map<number, Reply>>();
 
-  const notifySent = () => {
-    const now = Date.now();
-    if (now - lastSentTime < 1500) return; // debounce duplicate trigger
-    lastSentTime = now;
+  const notifySent = (ordinal: number) => {
     const key = location.pathname;
     const { messages } = scrapeMessages(provider);
-    const userCount = messages.filter((m) => m.role === 'user').length || userMessageCount(provider);
+    const turnId = crypto.randomUUID();
     const ctxTok = messages.reduce((acc, m) => acc + countTokens(m.text), 0);
     const features = provider === 'claude' ? detectClaudeTurnFeatures() : { attachments: 0 };
     const accountKey = provider === 'claude' ? getClaudeOrgIdFromDom() : 'default';
 
-    browser.runtime
+    const recorded = browser.runtime
       .sendMessage({
         type: 'MSG_SENT',
         provider,
         model: detectModel(provider),
         sessionId: `${provider}:${key}`,
-        title: document.title,
-        turnId: `${provider}:${key}:${userCount}`,
+        title: conversationTitle(document.title, provider),
+        turnId,
         accountKey,
         ctxTok,
         attachments: features.attachments,
         effort: features.effort,
       })
-      .catch((error) => {
-        console.error('[AI-CC] Background message failed:', error);
-      });
+      .then((response) => !!response?.ok)
+      .catch(() => false);
+    if (provider === 'claude') {
+      const pending = replies.get(key) ?? new Map<number, Reply>();
+      pending.set(ordinal, { turnId, recorded });
+      replies.set(key, pending);
+    }
+  };
+
+  // A cleared composer can precede the rendered user bubble. Reserve its ordinal
+  // so the observer cannot count the same send again when the bubble appears.
+  const confirm = () => {
+    if (!candidate) return;
+    const { input, before, path } = candidate;
+    const current = location.pathname;
+    const count = userMessageCount(provider);
+    const cleared = input.isConnected && !(getInputText(input) ?? input.textContent ?? '').trim();
+    if (!cleared && (current !== path || count !== before + 1)) return;
+    candidate = undefined;
+    const ordinal = Math.max(before + 1, count);
+    counts.set(current, ordinal);
+    notifySent(ordinal);
+  };
+
+  const watchSend = (input: HTMLElement | null) => {
+    confirm();
+    if (!input || !(getInputText(input) ?? input.textContent ?? '').trim()) return;
+    const path = location.pathname;
+    const before = Math.max(userMessageCount(provider), counts.get(path) ?? 0);
+    const attempt = { input, before, path };
+    candidate = attempt;
+    for (const delay of [0, 300, 1200]) {
+      window.setTimeout(() => {
+        if (candidate !== attempt) return;
+        confirm();
+        if (delay === 1200) candidate = undefined;
+      }, delay);
+    }
+  };
+
+  // Send only a token count and opaque ID to the worker, never the reply text.
+  const finishReplies = (path: string) => {
+    const pending = replies.get(path);
+    if (!pending?.size) return;
+    let ordinal = 0;
+    for (const message of scrapeMessages(provider).messages) {
+      if (message.role === 'user') {
+        ordinal++;
+        continue;
+      }
+      const reply = pending.get(ordinal);
+      if (!reply || message.role !== 'assistant' || !message.text.trim()) continue;
+      pending.delete(ordinal);
+      const index = ordinal;
+      const outTok = countTokens(message.text);
+      void reply.recorded.then(async (ok) => {
+        if (!ok) return;
+        const result = await browser.runtime.sendMessage({ type: 'TURN_COMPLETE', turnId: reply.turnId, outTok });
+        if (!result?.ok) pending.set(index, reply);
+      }).catch(() => pending.set(index, reply));
+    }
   };
 
   // Fast-path: listen for Alt+I inline improve, Enter key submission, and send button click
@@ -68,15 +126,7 @@ export function observeConversation(provider: ProviderId) {
         const input = target?.closest(
           '#prompt-textarea, [contenteditable="true"], textarea, rich-textarea, .ProseMirror',
         );
-        if (input) {
-          const val =
-            input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement
-              ? input.value
-              : input.textContent || '';
-          if (val.trim()) {
-            setTimeout(notifySent, 300);
-          }
-        }
+        if (input instanceof HTMLElement) watchSend(input);
       }
     },
     true,
@@ -91,9 +141,9 @@ export function observeConversation(provider: ProviderId) {
         (btn.getAttribute('data-testid')?.includes('send') ||
           btn.getAttribute('aria-label')?.toLowerCase().includes('send') ||
           btn.id === 'send-button' ||
-          btn.closest('[class*="input"], fieldset, form'))
+          (btn.type === 'submit' && btn.hasAttribute('type')))
       ) {
-        setTimeout(notifySent, 300);
+        watchSend(findInput());
       }
     },
     true,
@@ -101,22 +151,16 @@ export function observeConversation(provider: ProviderId) {
 
   const check = () => {
     const key = location.pathname;
+    confirm();
     const n = userMessageCount(provider);
     const prev = counts.get(key);
-
-    counts.set(key, n);
-
-    if (prev === undefined) {
-      return;
-    }
-
-    if (n > prev) {
-      notifySent();
-    }
+    if (prev === undefined || n > prev) counts.set(key, n);
+    if (prev !== undefined && n === prev + 1) notifySent(n);
 
     // Coding-aware snapshot: run ONLY after streaming completes, and by default only on claude.ai
     // (other providers require Coding mode enabled in Settings or manual Capture click).
     if (!isProviderStreaming(provider)) {
+      finishReplies(key);
       void getSettings().then((settings) => {
         if (!shouldAutoCaptureCodingSnapshot(provider, settings.codingMode)) return;
         const { artifacts, health } = extractCodeArtifacts(provider);
@@ -128,7 +172,7 @@ export function observeConversation(provider: ProviderId) {
               snapshot: {
                 chatId,
                 provider,
-                title: document.title.replace(/\s*[-|–].*$/, '') || 'Untitled',
+                title: conversationTitle(document.title, provider),
                 artifacts,
                 health,
                 messageCount: n,
@@ -143,7 +187,6 @@ export function observeConversation(provider: ProviderId) {
   const schedule = () => {
     clearTimeout(timer);
     timer = window.setTimeout(() => {
-      if (Date.now() - lastSentTime < 1500) return;
       const run = () => check();
       if (typeof (window as any).requestIdleCallback === 'function') {
         (window as any).requestIdleCallback(run, { timeout: 500 });
